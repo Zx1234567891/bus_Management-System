@@ -2,8 +2,9 @@
 公交安全管理系统 - Flask Web应用
 """
 from flask import Flask, render_template, request, jsonify, session, redirect, url_for, send_from_directory
-import pymysql
-from pymysql.cursors import DictCursor
+import psycopg2
+import psycopg2.errors
+from psycopg2.extras import RealDictCursor
 from datetime import datetime, date, timedelta
 from decimal import Decimal
 from functools import wraps
@@ -29,20 +30,27 @@ app.config['UPLOAD_FOLDER'] = UPLOAD_FOLDER
 app.config['VIDEO_FOLDER'] = VIDEO_FOLDER
 app.config['MAX_CONTENT_LENGTH'] = MAX_VIDEO_SIZE
 
-# 数据库配置
+# 数据库配置 (openGauss)
 DB_CONFIG = {
     'host': 'localhost',
-    'port': 3306,
+    'port': 5432,
     'user': 'root',
     'password': 'root',
     'database': 'bus_safety_system',
-    'charset': 'utf8mb4',
-    'cursorclass': DictCursor
+    'cursor_factory': RealDictCursor
 }
 
 def get_db():
     """获取数据库连接"""
-    return pymysql.connect(**DB_CONFIG)
+    conn = psycopg2.connect(
+        host=DB_CONFIG['host'],
+        port=DB_CONFIG['port'],
+        user=DB_CONFIG['user'],
+        password=DB_CONFIG['password'],
+        dbname=DB_CONFIG['database']
+    )
+    conn.cursor_factory = RealDictCursor
+    return conn
 
 def json_serial(obj):
     """JSON序列化辅助函数"""
@@ -241,6 +249,7 @@ def register():
             cursor.execute("""
                 INSERT INTO employee (emp_code, name, gender, id_card, phone, address, hire_date, status)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, '在职')
+                RETURNING employee_id
             """, (
                 data['emp_code'],
                 data['name'],
@@ -250,8 +259,8 @@ def register():
                 data.get('address'),
                 data['hire_date']
             ))
-            
-            employee_id = cursor.lastrowid
+
+            employee_id = cursor.fetchone()['employee_id']
             
             # 创建用户凭证
             password_hash, salt = hash_password(data['password'])
@@ -330,7 +339,7 @@ def get_dashboard_charts():
             cursor.execute("""
                 SELECT DATE(violation_time) as date, COUNT(*) as count
                 FROM violation_record
-                WHERE violation_time >= DATE_SUB(CURDATE(), INTERVAL 30 DAY)
+                WHERE violation_time >= CURRENT_DATE - INTERVAL '30 days'
                 GROUP BY DATE(violation_time)
                 ORDER BY date
             """)
@@ -743,7 +752,7 @@ def get_buses():
             
             sql += " ORDER BY r.route_code, b.plate_number"
             
-            cursor.execute(sql, tuple(params) if params else None)
+            cursor.execute(sql, tuple(params) if params else ())
             return jsonify({'success': True, 'data': cursor.fetchall()})
     finally:
         conn.close()
@@ -791,10 +800,11 @@ def add_driver():
             cursor.execute("""
                 INSERT INTO employee (emp_code, name, gender, id_card, phone, address, hire_date)
                 VALUES (%s, %s, %s, %s, %s, %s, %s)
+                RETURNING employee_id
             """, (data['emp_code'], data['name'], data['gender'], data['id_card'],
                   data.get('phone'), data.get('address'), data['hire_date']))
-            
-            employee_id = cursor.lastrowid
+
+            employee_id = cursor.fetchone()['employee_id']
             
             # 插入司机表
             cursor.execute("""
@@ -816,24 +826,27 @@ def add_driver():
             
             conn.commit()
             return jsonify({'success': True, 'message': '司机添加成功，默认密码：123456', 'id': employee_id})
-    except Exception as e:
+    except psycopg2.errors.UniqueViolation as e:
         conn.rollback()
         error_msg = str(e)
-        # 解析MySQL错误，返回友好提示
-        if '1062' in error_msg or 'Duplicate entry' in error_msg:
-            if 'emp_code' in error_msg:
-                error_msg = '该工号已存在，请使用其他工号'
-            elif 'id_card' in error_msg:
-                error_msg = '该身份证号已被使用，请检查身份证号是否正确'
-            elif 'license_no' in error_msg:
-                error_msg = '该驾驶证号已存在'
-            else:
-                error_msg = '数据重复，请检查输入信息'
-        elif '1048' in error_msg or 'cannot be null' in error_msg:
-            error_msg = '必填字段不能为空，请检查所有必填项'
-        elif '1452' in error_msg:
-            error_msg = '线路不存在，请选择有效的线路'
+        if 'emp_code' in error_msg:
+            error_msg = '该工号已存在，请使用其他工号'
+        elif 'id_card' in error_msg:
+            error_msg = '该身份证号已被使用，请检查身份证号是否正确'
+        elif 'license_no' in error_msg:
+            error_msg = '该驾驶证号已存在'
+        else:
+            error_msg = '数据重复，请检查输入信息'
         return jsonify({'success': False, 'message': error_msg})
+    except psycopg2.errors.NotNullViolation:
+        conn.rollback()
+        return jsonify({'success': False, 'message': '必填字段不能为空，请检查所有必填项'})
+    except psycopg2.errors.ForeignKeyViolation:
+        conn.rollback()
+        return jsonify({'success': False, 'message': '线路不存在，请选择有效的线路'})
+    except Exception as e:
+        conn.rollback()
+        return jsonify({'success': False, 'message': str(e)})
     finally:
         conn.close()
 
@@ -847,31 +860,36 @@ def add_bus():
     try:
         with conn.cursor() as cursor:
             cursor.execute("""
-                INSERT INTO bus (plate_number, bus_code, model, brand, seats, 
+                INSERT INTO bus (plate_number, bus_code, model, brand, seats,
                                 purchase_date, route_id, status)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING bus_id
             """, (data['plate_number'], data['bus_code'], data.get('model'),
                   data.get('brand'), data.get('seats'), data.get('purchase_date'),
                   data.get('route_id') or None, data.get('status', '运营中')))
-            
+
+            new_bus_id = cursor.fetchone()['bus_id']
             conn.commit()
-            return jsonify({'success': True, 'message': '车辆添加成功', 'id': cursor.lastrowid})
-    except Exception as e:
+            return jsonify({'success': True, 'message': '车辆添加成功', 'id': new_bus_id})
+    except psycopg2.errors.UniqueViolation as e:
         conn.rollback()
         error_msg = str(e)
-        # 解析MySQL错误，返回友好提示
-        if '1062' in error_msg or 'Duplicate entry' in error_msg:
-            if 'plate_number' in error_msg:
-                error_msg = '该车牌号已存在，请检查车牌号是否正确'
-            elif 'bus_code' in error_msg:
-                error_msg = '该车辆编号已存在，请使用其他编号'
-            else:
-                error_msg = '数据重复，请检查输入信息'
-        elif '1048' in error_msg or 'cannot be null' in error_msg:
-            error_msg = '必填字段不能为空，请检查所有必填项'
-        elif '1452' in error_msg:
-            error_msg = '线路不存在，请选择有效的线路'
+        if 'plate_number' in error_msg:
+            error_msg = '该车牌号已存在，请检查车牌号是否正确'
+        elif 'bus_code' in error_msg:
+            error_msg = '该车辆编号已存在，请使用其他编号'
+        else:
+            error_msg = '数据重复，请检查输入信息'
         return jsonify({'success': False, 'message': error_msg})
+    except psycopg2.errors.NotNullViolation:
+        conn.rollback()
+        return jsonify({'success': False, 'message': '必填字段不能为空，请检查所有必填项'})
+    except psycopg2.errors.ForeignKeyViolation:
+        conn.rollback()
+        return jsonify({'success': False, 'message': '线路不存在，请选择有效的线路'})
+    except Exception as e:
+        conn.rollback()
+        return jsonify({'success': False, 'message': str(e)})
     finally:
         conn.close()
 
@@ -915,22 +933,25 @@ def update_bus(bus_id):
             
             conn.commit()
             return jsonify({'success': True, 'message': '车辆信息更新成功'})
-    except Exception as e:
+    except psycopg2.errors.UniqueViolation as e:
         conn.rollback()
         error_msg = str(e)
-        # 解析MySQL错误，返回友好提示
-        if '1062' in error_msg or 'Duplicate entry' in error_msg:
-            if 'plate_number' in error_msg:
-                error_msg = '该车牌号已被其他车辆使用'
-            elif 'bus_code' in error_msg:
-                error_msg = '该车辆编号已被其他车辆使用'
-            else:
-                error_msg = '数据重复，请检查输入信息'
-        elif '1048' in error_msg or 'cannot be null' in error_msg:
-            error_msg = '必填字段不能为空'
-        elif '1452' in error_msg:
-            error_msg = '线路不存在，请选择有效的线路'
+        if 'plate_number' in error_msg:
+            error_msg = '该车牌号已被其他车辆使用'
+        elif 'bus_code' in error_msg:
+            error_msg = '该车辆编号已被其他车辆使用'
+        else:
+            error_msg = '数据重复，请检查输入信息'
         return jsonify({'success': False, 'message': error_msg})
+    except psycopg2.errors.NotNullViolation:
+        conn.rollback()
+        return jsonify({'success': False, 'message': '必填字段不能为空'})
+    except psycopg2.errors.ForeignKeyViolation:
+        conn.rollback()
+        return jsonify({'success': False, 'message': '线路不存在，请选择有效的线路'})
+    except Exception as e:
+        conn.rollback()
+        return jsonify({'success': False, 'message': str(e)})
     finally:
         conn.close()
 
@@ -1004,14 +1025,16 @@ def add_violation():
                     station_id, violation_type_id, violation_time, violation_location,
                     recorded_by, remarks, video_url)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING record_id
             """, (data['driver_id'], data['bus_id'], driver_info['fleet_id'],
                   driver_info['route_id'], data.get('station_id') or None,
                   data['violation_type_id'], data['violation_time'],
                   data.get('violation_location'), data['recorded_by'],
                   data.get('remarks'), data.get('video_url')))
-            
+
+            new_record_id = cursor.fetchone()['record_id']
             conn.commit()
-            return jsonify({'success': True, 'message': '违章记录添加成功', 'id': cursor.lastrowid})
+            return jsonify({'success': True, 'message': '违章记录添加成功', 'id': new_record_id})
     except Exception as e:
         conn.rollback()
         return jsonify({'success': False, 'message': str(e)})
@@ -1216,29 +1239,29 @@ DEEPSEEK_API_URL = "https://api.deepseek.com/v1/chat/completions"
 
 # 数据库表结构描述（供AI生成SQL使用）
 DB_SCHEMA_DESC = """
-【数据库名】bus_safety_system（MySQL）
+【数据库名】bus_safety_system（openGauss）
 
 【数据库表结构】
 1. employee（员工基础信息表）
-   - employee_id INT PRIMARY KEY AUTO_INCREMENT  -- 员工ID
+   - employee_id SERIAL PRIMARY KEY  -- 员工ID
    - emp_code VARCHAR(20) UNIQUE  -- 员工工号
    - name VARCHAR(50)  -- 姓名
-   - gender ENUM('男','女')  -- 性别
+   - gender gender_type('男','女')  -- 性别
    - id_card VARCHAR(18) UNIQUE  -- 身份证号
    - phone VARCHAR(11)  -- 联系电话
    - address VARCHAR(200)  -- 家庭住址
    - hire_date DATE  -- 入职日期
-   - status ENUM('在职','离职','休假')  -- 状态
+   - status employee_status_type('在职','离职','休假')  -- 状态
 
 2. fleet（车队信息表）
-   - fleet_id INT PRIMARY KEY AUTO_INCREMENT  -- 车队ID
+   - fleet_id SERIAL PRIMARY KEY  -- 车队ID
    - fleet_code VARCHAR(20) UNIQUE  -- 车队编号
    - fleet_name VARCHAR(100)  -- 车队名称
    - captain_id INT  -- 队长ID（关联employee.employee_id）
    - description VARCHAR(500)  -- 描述
 
 3. route（公交线路表）
-   - route_id INT PRIMARY KEY AUTO_INCREMENT  -- 线路ID
+   - route_id SERIAL PRIMARY KEY  -- 线路ID
    - route_code VARCHAR(20) UNIQUE  -- 线路编号（如101路）
    - route_name VARCHAR(100)  -- 线路名称
    - fleet_id INT  -- 所属车队ID（关联fleet.fleet_id）
@@ -1246,19 +1269,19 @@ DB_SCHEMA_DESC = """
    - end_station VARCHAR(100)  -- 终点站
    - total_distance DECIMAL(10,2)  -- 总里程
    - ticket_price DECIMAL(5,2)  -- 票价
-   - status ENUM('运营中','停运','调整中')
+   - status route_status_type('运营中','停运','调整中')
 
 4. driver（司机信息表，继承employee）
    - driver_id INT PRIMARY KEY  -- 司机ID（=employee_id）
    - license_no VARCHAR(20) UNIQUE  -- 驾驶证号
-   - license_type ENUM('A1','A3','B1')  -- 驾照类型
+   - license_type license_type_enum('A1','A3','B1')  -- 驾照类型
    - license_expire_date DATE  -- 驾照有效期
    - route_id INT  -- 所属线路ID（关联route.route_id）
-   - is_route_captain TINYINT(1)  -- 是否路队长(0/1)
+   - is_route_captain SMALLINT  -- 是否路队长(0/1)
    - driving_years INT  -- 驾龄
 
 5. bus（公交车辆表）
-   - bus_id INT PRIMARY KEY AUTO_INCREMENT  -- 车辆ID
+   - bus_id SERIAL PRIMARY KEY  -- 车辆ID
    - plate_number VARCHAR(10) UNIQUE  -- 车牌号
    - bus_code VARCHAR(20) UNIQUE  -- 车辆编号
    - model VARCHAR(50)  -- 车型
@@ -1266,34 +1289,34 @@ DB_SCHEMA_DESC = """
    - seats INT  -- 座位数
    - purchase_date DATE  -- 购置日期
    - route_id INT  -- 所属线路ID
-   - status ENUM('运营中','维修中','报废','备用')
+   - status bus_status_type('运营中','维修中','报废','备用')
 
 6. station（公交站点表）
-   - station_id INT PRIMARY KEY AUTO_INCREMENT
+   - station_id SERIAL PRIMARY KEY
    - station_code VARCHAR(20) UNIQUE  -- 站点编号
    - station_name VARCHAR(100)  -- 站点名称
    - address VARCHAR(200)
 
 7. violation_type（违章类型表）
-   - type_id INT PRIMARY KEY AUTO_INCREMENT
+   - type_id SERIAL PRIMARY KEY
    - type_code VARCHAR(20) UNIQUE  -- 违章代码
    - type_name VARCHAR(100)  -- 违章名称（闯红灯/未礼让斑马线/压线/违章停车等）
    - penalty_points INT  -- 扣分
    - fine_amount DECIMAL(10,2)  -- 罚款
-   - severity ENUM('轻微','一般','严重','特别严重')
+   - severity severity_type('轻微','一般','严重','特别严重')
 
 8. violation_record（违章记录表）
-   - record_id INT PRIMARY KEY AUTO_INCREMENT
+   - record_id SERIAL PRIMARY KEY
    - driver_id INT  -- 违章司机ID
    - bus_id INT  -- 违章车辆ID
    - fleet_id INT  -- 所属车队ID
    - route_id INT  -- 所属线路ID
    - station_id INT  -- 违章站点ID
    - violation_type_id INT  -- 违章类型ID
-   - violation_time DATETIME  -- 违章时间
+   - violation_time TIMESTAMP  -- 违章时间
    - violation_location VARCHAR(200)  -- 违章地点
    - recorded_by INT  -- 记录人ID
-   - status ENUM('待处理','已确认','已申诉','已撤销')
+   - status violation_status_type('待处理','已确认','已申诉','已撤销')
    - remarks VARCHAR(500)
    - video_url VARCHAR(500)
 
@@ -1305,7 +1328,7 @@ DB_SCHEMA_DESC = """
 """
 
 # 自然语言转SQL的系统提示词
-NL2SQL_SYSTEM_PROMPT = """你是一个专业的SQL生成助手，负责将用户的自然语言请求转换为MySQL SQL语句并解读执行结果。
+NL2SQL_SYSTEM_PROMPT = """你是一个专业的SQL生成助手，负责将用户的自然语言请求转换为openGauss（兼容PostgreSQL语法）SQL语句并解读执行结果。
 
 """ + DB_SCHEMA_DESC + """
 
@@ -1394,7 +1417,7 @@ SYSTEM_PROMPT = """你是一个专业的公交安全管理系统智能助手。�
 【注意事项】
 - 视频文件不能超过100MB
 - 支持深色/浅色主题切换
-- 所有数据实时保存到MySQL数据库
+- 所有数据实时保存到openGauss数据库
 
 请用友好、专业的语气回答用户问题，提供清晰的操作步骤和实用建议。"""
 
