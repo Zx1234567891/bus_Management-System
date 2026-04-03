@@ -16,7 +16,7 @@
 
 **初次使用需导入用户凭证表：**
 ```bash
-mysql -u root -proot < user_credentials.sql
+gsql -d bus_safety_system -U root -W root -f user_credentials.sql
 ```
 
 ## 🔒 安全功能
@@ -69,8 +69,8 @@ mysql -u root -proot < user_credentials.sql
 
 ### 方法2：手动启动
 ```bash
-# 1. 确保MySQL服务运行
-net start MySQL80
+# 1. 确保openGauss服务运行
+gs_ctl start -D /opt/gaussdb/data
 
 # 2. 启动Flask应用
 python app.py
@@ -84,13 +84,13 @@ python app.py
 ## 停止服务
 
 - **停止Flask**: 按 `Ctrl + C` 或双击 `stop.bat`
-- **停止MySQL**: `net stop MySQL80` (需管理员权限)
+- **停止openGauss**: `gs_ctl stop -D /opt/gaussdb/data`
 
 ## 数据库配置
 
 ```python
 host: localhost
-port: 3306
+port: 5432
 user: root
 password: root
 database: bus_safety_system
@@ -98,12 +98,12 @@ database: bus_safety_system
 
 配置文件位置：
 - `config.py`
-- `app.py` (第13-22行)
+- `app.py` (第33-41行)
 
 ## 系统要求
 
 - Python 3.7+
-- MySQL 8.0
+- openGauss 3.0+（兼容PostgreSQL协议）
 - 依赖包见 `requirements.txt`
 
 ## 项目结构
@@ -160,5 +160,5 @@ bus-web/
 
 ⚠️ 首次使用需要导入数据库：
 ```bash
-mysql -u root -proot < bus_safety_system.sql
+gsql -d bus_safety_system -U root -W root -f bus_safety_system.sql
 ```
